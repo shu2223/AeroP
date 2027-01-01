@@ -1,5 +1,9 @@
 # Changelog · 更新记录
 
+## v3.1.0 · 2027-01-02
+
+新增用户态 Linux 公网网关、Windows 与 Linux 全局及 CIDR 分流客户端。支持客户端 NAT 映射学习、受保护的 DNS 路由、自动转发及地址转换、重连保护和定时退出。使用 [VPN 指南](docs/vpn.md) 生成配置。参阅[验证范围](docs/vpn-validation.md)。
+
 ## v3.0.0 · 2027-01-01
 
 AeroP/3 is the only active implementation in this workspace. It includes the Rust SDK, CLI, Linux kernel module source and isolated test tools. Previously published tags remain available in Git.

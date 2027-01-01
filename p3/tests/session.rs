@@ -198,3 +198,83 @@ async fn retry_only_transient_failures() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn gateway_through_nat_authenticates_both_directions() -> Result<()> {
+    let (_tmp, mut c, mut s) = pair(Cipher::Aes)?;
+    c.mode = aerop3::Mode::Full;
+    c.dns = vec!["1.1.1.1".parse()?];
+    s.mode = aerop3::Mode::Gateway;
+    // No preconfigured client public address or UDP port.
+    s.peer = "0.0.0.0:0".parse()?;
+    c.local = "0.0.0.0:0".parse()?;
+    let mut request = packet(&c, 60);
+    request[16..20].copy_from_slice(&[8, 8, 8, 8]);
+    let mut reply = packet(&s, 60);
+    reply[12..16].copy_from_slice(&[8, 8, 8, 8]);
+    let server = with_channel(&s, async |ch| {
+        let mut data = [0; 9100];
+        assert_eq!(ch.recv(&mut data).await?, request);
+        ch.send(&reply).await?;
+        std::future::pending::<Result<()>>().await
+    });
+    let client = async {
+        sleep(Duration::from_millis(80)).await;
+        with_channel(&c, async |ch| {
+            let mut data = [0; 9100];
+            let mut forged = request.clone();
+            forged[12..16].copy_from_slice(&[8, 8, 4, 4]);
+            assert!(ch.send(&forged).await.is_err());
+            forged[12..16].copy_from_slice(&c.local4.octets());
+            forged[16..20].copy_from_slice(&[169, 254, 169, 254]);
+            assert!(ch.send(&forged).await.is_err());
+            ch.send(&request).await?;
+            assert_eq!(ch.recv(&mut data).await?, reply);
+            Ok(())
+        })
+        .await
+    };
+    tokio::select! {r=server=>r,r=client=>r,_=sleep(Duration::from_secs(6))=>panic!("timeout")}
+}
+
+#[tokio::test]
+async fn split_tunnels_only_selected_ipv6_and_dns_and_counts_payloads() -> Result<()> {
+    let (_tmp, mut c, mut s) = pair(Cipher::ChaCha)?;
+    c.mode = aerop3::Mode::Split;
+    c.routes = vec!["2606:4700::/32".parse()?];
+    c.dns = vec!["9.9.9.9".parse()?];
+    s.mode = aerop3::Mode::Gateway;
+    s.peer = "0.0.0.0:0".parse()?;
+    let mut ipv6 = vec![0u8; 80];
+    ipv6[0] = 0x60;
+    ipv6[5] = 40;
+    ipv6[8..24].copy_from_slice(&c.local6.octets());
+    ipv6[24..40].copy_from_slice(
+        &"2606:4700:4700::1111"
+            .parse::<std::net::Ipv6Addr>()?
+            .octets(),
+    );
+    let mut dns = packet(&c, 56);
+    dns[16..20].copy_from_slice(&[9; 4]);
+    let server = with_channel(&s, async |ch| {
+        let mut b = [0; 9100];
+        assert_eq!(ch.recv(&mut b).await?, ipv6);
+        assert_eq!(ch.recv(&mut b).await?, dns);
+        assert_eq!(ch.traffic().1, 136);
+        Ok(())
+    });
+    let client = async {
+        sleep(Duration::from_millis(80)).await;
+        with_channel(&c, async |ch| {
+            let mut miss = packet(&c, 60);
+            miss[16..20].copy_from_slice(&[8; 4]);
+            assert!(ch.send(&miss).await.is_err());
+            ch.send(&ipv6).await?;
+            ch.send(&dns).await?;
+            assert_eq!(ch.traffic().0, 136);
+            std::future::pending::<Result<()>>().await
+        })
+        .await
+    };
+    tokio::select! {r=server=>r,r=client=>r,_=sleep(Duration::from_secs(5))=>panic!("timeout")}
+}

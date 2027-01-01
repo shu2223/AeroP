@@ -1,6 +1,6 @@
-# AeroP/3 · 3.0.0
+# AeroP/3 · 3.1.0
 
-P3 是 AeroP 唯一研发主线。[架构决定](../docs/adr/0004-p3.md)和[线协议](../docs/p3-wire.md)说明了传输格式、安全假设、轮换顺序与使用边界。当前提供点对点 IPv4、IPv6 隧道。Linux 内核模块使用 GPL-2.0-only，Rust 部分遵循项目 Apache-2.0 许可。
+P3 是 AeroP 唯一研发主线。[架构决定](../docs/adr/0004-p3.md)和[线协议](../docs/p3-wire.md)说明了传输格式、安全假设、轮换顺序与使用边界。新增[全局和分流 VPN](../docs/vpn.md)，下文的 init 和实验命令仍使用点对点模式。Linux 内核模块使用 GPL-2.0-only，Rust 部分遵循项目 Apache-2.0 许可。
 
 ## 本机验证
 
@@ -55,7 +55,7 @@ aerop3 check labpair/client/p3.toml
 
 `init` 只接受不存在的新目录。每端只持有自己的子目录。配置中的身份路径相对于 TOML 文件解析。可将任一端的 `kernel` 改为 `true`，其余协商参数需一致。Linux 内核模式检查独立网络命名空间和默认路由。Windows 仅支持用户态，请在本端 TOML 添加 `wintun = 'C:\trusted\wintun.dll'` 并替换为实际可信路径。
 
-先在服务端运行 `aerop3 run labpair/server/p3.toml`，再在客户端运行 `aerop3 run labpair/client/p3.toml`。默认在瞬时断线后退避重连，每次重连重新握手。用 `--once` 限定单次会话。认证与配置错误需要人工检查。默认内层客户端为 10.83.0.0 与 fd83::，服务端为 10.83.0.1 与 fd83::1，前缀分别为 /31、/127。只允许双方点对点通信，不设置外部转发、DNS、默认路由或 NAT。
+先在服务端运行 `aerop3 run labpair/server/p3.toml`，再在客户端运行 `aerop3 run labpair/client/p3.toml`。默认在瞬时断线后退避重连，每次重连重新握手。用 `--once` 限定单次会话。认证与配置错误需要人工检查。默认内层客户端为 10.83.0.0 与 fd83::，服务端为 10.83.0.1 与 fd83::1，前缀分别为 /31、/127。该模式只允许双方点对点通信，不设置外部转发、DNS、默认路由或 NAT。
 
 ### 跨平台互通与恢复
 

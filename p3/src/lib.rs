@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 //! AeroP/3. A new directional key and salt are required for every epoch.
 mod control;
+mod network;
+mod vpn;
 use anyhow::{Result, ensure};
-pub use control::{Config, init};
+pub use control::{Config, init, init_vpn};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+pub use vpn::Mode;
 
 pub const OVERHEAD: usize = 32;
 pub const MAX_MTU: usize = 9000;

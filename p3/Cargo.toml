@@ -1,12 +1,13 @@
 [package]
 name = "aerop3"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
 
 [dependencies]
 anyhow = "1"
+ipnet = { version="2", features=["serde"] }
 clap = {version="4", features=["derive"]}
 rcgen = "0.14"
 ring = "0.17"

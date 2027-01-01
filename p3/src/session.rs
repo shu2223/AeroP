@@ -1,10 +1,13 @@
 use crate::{
-    Config, LIMIT, MAX_MTU, OVERHEAD, Receiver, Sender,
+    Config, LIMIT, MAX_MTU, Mode, OVERHEAD, Receiver, Sender,
     control::{self, Stream},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -51,10 +54,13 @@ trait Plane {
     fn switch(&self, id: u32) -> Result<()>;
     fn count(&self) -> Result<u64>;
 }
-/// Connected UDP channel. Only complete packets between configured inner hosts pass.
+/// Connected UDP channel. Enforces the configured inner IP policy in both directions.
 pub struct Channel {
     cfg: Config,
     socket: UdpSocket,
+    sent: AtomicU64,
+    received: AtomicU64,
+    authenticated: AtomicU64,
     keys: Mutex<Keys>,
     pacing: Option<(u32, tokio::sync::Mutex<tokio::time::Instant>)>,
 }
@@ -81,49 +87,75 @@ fn allowed(c: &Config, b: &[u8], out: bool) -> bool {
     if b.len() < 20 || b.len() > c.mtu as usize {
         return false;
     }
-    let (a, d, u, v) = if out {
-        (c.local4, c.peer4, c.local6, c.peer6)
-    } else {
-        (c.peer4, c.local4, c.peer6, c.local6)
-    };
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let v4 = |i| IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&b[i..i + 4]).unwrap()));
+    let v6 = |i| IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&b[i..i + 16]).unwrap()));
     let len = |i| u16::from_be_bytes([b[i], b[i + 1]]) as usize;
     match b[0] >> 4 {
         4 => {
             (b[0] & 15) >= 5
                 && usize::from(b[0] & 15) * 4 <= b.len()
                 && len(2) == b.len()
-                && b[12..16] == a.octets()
-                && b[16..20] == d.octets()
+                && c.permits(v4(12), v4(16), out)
         }
-        6 => {
-            b.len() >= 40
-                && len(4) + 40 == b.len()
-                && b[8..24] == u.octets()
-                && b[24..40] == v.octets()
-        }
+        6 => b.len() >= 40 && len(4) + 40 == b.len() && c.permits(v6(8), v6(24), out),
         _ => false,
     }
 }
 
 impl Channel {
+    /// Inner IP bytes sent and received in this session, excluding keepalives.
+    pub fn traffic(&self) -> (u64, u64) {
+        (self.sent.load(Relaxed), self.received.load(Relaxed))
+    }
+    async fn heartbeat(&self, watch_rx: bool) -> Result<()> {
+        if self.cfg.mode == Mode::Pair {
+            return std::future::pending().await;
+        }
+        let mut last = 0;
+        let mut misses = 0u64;
+        loop {
+            sleep(Duration::from_secs(10)).await;
+            let now = self.authenticated.load(Relaxed);
+            if now == last {
+                misses += 1;
+            } else {
+                misses = 0;
+            }
+            if watch_rx && misses >= 4 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "VPN UDP path unavailable",
+                )
+                .into());
+            }
+            last = now;
+            self.transmit(&mut [0; OVERHEAD + 1]).await?;
+            let (tx, rx) = self.traffic();
+            eprintln!("P3 VPN tx_bytes={tx} rx_bytes={rx} epoch={}", self.epoch());
+        }
+    }
     pub fn mtu(&self) -> u16 {
         self.cfg.mtu
     }
     pub fn epoch(&self) -> u32 {
         self.keys.lock().unwrap().current.n
     }
-    async fn new(c: &Config, k: &[u8; 72], sdk: bool) -> Result<Self> {
-        let socket = UdpSocket::bind(c.local).await?;
-        socket.connect(c.peer).await?;
+    async fn new(c: &Config, stream: &mut Stream, sdk: bool) -> Result<Self> {
+        let k = control::export(c, stream, 1)?;
+        let socket = crate::vpn::bind(c, stream).await?;
         Ok(Self {
             cfg: c.clone(),
             socket,
+            sent: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            authenticated: AtomicU64::new(0),
             pacing: c
                 .bandwidth_mbps
                 .filter(|_| sdk || cfg!(windows))
                 .map(|v| (v, tokio::sync::Mutex::new(tokio::time::Instant::now()))),
             keys: Mutex::new(Keys {
-                current: Epoch::new(c, 1, k)?,
+                current: Epoch::new(c, 1, &k)?,
                 alternate: None,
             }),
         })
@@ -144,6 +176,9 @@ impl Channel {
             keys.current.tx.seal(buf)?;
         }
         ensure!(self.socket.send(buf).await? == buf.len(), "short UDP write");
+        if buf.len() > OVERHEAD + 1 {
+            self.sent.fetch_add((buf.len() - OVERHEAD) as u64, Relaxed);
+        }
         Ok(())
     }
     pub async fn send(&self, ip: &[u8]) -> Result<()> {
@@ -165,10 +200,12 @@ impl Channel {
             if n <= OVERHEAD || n > self.cfg.mtu as usize + OVERHEAD {
                 continue;
             }
-            if self.keys.lock().unwrap().open(&mut b[..n]).is_ok()
-                && allowed(&self.cfg, &b[16..n - 16], false)
-            {
-                return Ok(&b[16..n - 16]);
+            if self.keys.lock().unwrap().open(&mut b[..n]).is_ok() {
+                self.authenticated.fetch_add(1, Relaxed);
+                if allowed(&self.cfg, &b[16..n - 16], false) {
+                    self.received.fetch_add((n - OVERHEAD) as u64, Relaxed);
+                    return Ok(&b[16..n - 16]);
+                }
             }
         }
     }
@@ -282,15 +319,19 @@ async fn monitored(
     s: Stream,
     p: &impl Plane,
 ) -> Result<()> {
+    let mut route = original.clone();
+    if original.mode == Mode::Gateway {
+        route.peer = negotiated.peer;
+    }
     let watch = async {
         loop {
             sleep(Duration::from_secs(2)).await;
-            let cap = control::route_cap(original)?;
+            let cap = control::route_cap(&route)?;
             if cap != first {
                 // Do not rebuild on a transient rise. A drop may black-hole full-size packets.
                 if cap > first {
                     sleep(Duration::from_secs(2)).await;
-                    if control::route_cap(original)? != cap {
+                    if control::route_cap(&route)? != cap {
                         continue;
                     }
                 }
@@ -315,6 +356,7 @@ impl std::error::Error for SmallerPath {}
 /// Maintain a CLI link. A new session always uses a fresh TLS handshake and packet keys.
 pub async fn supervise(c: &Config) -> Result<()> {
     use std::io::ErrorKind::*;
+    let _guard = crate::network::Network::guard(c)?;
     let mut ceiling = c.mtu;
     let mut delay = Duration::from_millis(250);
     loop {
@@ -348,6 +390,12 @@ pub async fn supervise(c: &Config) -> Result<()> {
             ceiling = 1280;
         }
         if !retry {
+            if _guard.is_some() {
+                eprintln!(
+                    "VPN stopped: {err:#}. Traffic remains blocked. Press Ctrl+C to restore the network."
+                );
+                return std::future::pending().await;
+            }
             return Err(err);
         }
         if started.elapsed() > Duration::from_secs(12) {
@@ -385,10 +433,11 @@ where
     let (mut s, initial_cap) = connect(&mut cfg, c.mtu).await?;
     let offered = c;
     let c = &cfg;
-    let ch = Channel::new(c, &*control::export(c, &s, 1)?, true).await?;
+    let ch = Channel::new(c, &mut s, true).await?;
     timeout(Duration::from_secs(15), ready(&mut s)).await??;
     tokio::select! {
     r=monitored(offered,initial_cap,c,s,&ch)=>{r?;bail!("control ended")},
+    r=ch.heartbeat(false)=>{r?;bail!("heartbeat ended")},
     result=f(&ch)=>result
     }
 }
@@ -514,6 +563,7 @@ mod linux {
     }
 }
 pub async fn run(c: &Config) -> Result<()> {
+    let _guard = crate::network::Network::guard(c)?;
     run_capped(c, c.mtu).await
 }
 async fn run_capped(c: &Config, ceiling: u16) -> Result<()> {
@@ -535,7 +585,7 @@ async fn run_capped(c: &Config, ceiling: u16) -> Result<()> {
     let (mut s, initial_cap) = connect(&mut cfg, ceiling).await?;
     let offered = c;
     let c = &cfg;
-    let ch = Channel::new(c, &*control::export(c, &s, 1)?, false).await?;
+    let ch = Channel::new(c, &mut s, false).await?;
     let builder = tun_rs::DeviceBuilder::new()
         .name(c.interface.clone())
         .mtu(c.mtu);
@@ -551,7 +601,8 @@ async fn run_capped(c: &Config, ceiling: u16) -> Result<()> {
     let dev = builder.build_async()?;
     #[cfg(target_os = "linux")]
     addresses(c)?;
-    timeout(Duration::from_secs(15), ready(&mut s)).await??;
+    let _link = crate::network::Network::link(c)?;
+    timeout(Duration::from_secs(30), ready(&mut s)).await??;
     eprintln!("P3 userspace ready {} mtu {}", c.interface, c.mtu);
-    tokio::select! {result=monitored(offered,initial_cap,c,s,&ch)=>result,result=ch.pump(&dev)=>result}
+    tokio::select! {result=monitored(offered,initial_cap,c,s,&ch)=>result,result=ch.pump(&dev)=>result,result=ch.heartbeat(true)=>result}
 }

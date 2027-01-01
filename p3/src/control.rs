@@ -1,4 +1,4 @@
-use super::{Cipher, MAX_MTU};
+use super::{Cipher, MAX_MTU, Mode};
 use anyhow::{Context, Result, ensure};
 use rustls::{
     RootCertStore,
@@ -25,6 +25,12 @@ const LABEL: &[u8] = b"EXPORTER-AeroP-3-traffic-v1";
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: bool,
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default)]
+    pub routes: Vec<ipnet::IpNet>,
+    #[serde(default)]
+    pub dns: Vec<std::net::IpAddr>,
     pub identity: PathBuf,
     pub local: SocketAddrV4,
     pub peer: SocketAddrV4,
@@ -74,7 +80,8 @@ impl Config {
             "MTU or lifetime"
         );
         ensure!(
-            self.local != self.peer && self.local.port() != 0 && self.peer.port() != 0,
+            self.local != self.peer
+                && (self.mode != Mode::Pair || (self.local.port() != 0 && self.peer.port() != 0)),
             "endpoints"
         );
         ensure!(
@@ -84,7 +91,15 @@ impl Config {
                 && u128::from(self.local6) ^ u128::from(self.peer6) == 1,
             "use one /31 and one /127"
         );
-        for a in [self.local4, self.peer4, *self.local.ip(), *self.peer.ip()] {
+        self.validate_vpn()?;
+        let mut addresses = vec![self.local4, self.peer4];
+        if self.server || self.mode == Mode::Pair {
+            addresses.push(*self.local.ip());
+        }
+        if !self.server || self.mode == Mode::Pair {
+            addresses.push(*self.peer.ip());
+        }
+        for a in addresses {
             ensure!(
                 !a.is_unspecified() && !a.is_multicast() && !a.is_broadcast(),
                 "invalid IPv4"
@@ -146,6 +161,13 @@ impl Config {
     }
     fn context(&self, epoch: u32) -> Vec<u8> {
         let mut v = self.prefix(self.server, epoch);
+        if self.mode != Mode::Pair {
+            // Bind the VPN profile to the handshake. The client's NAT mapping
+            // is unknown and is authenticated separately for each session.
+            v[1] = b'V';
+            v[8..16].fill(0);
+            v[16..18].fill(0);
+        }
         v.extend(self.mtu.to_be_bytes());
         v.extend(self.renew_seconds.to_be_bytes());
         v
@@ -163,18 +185,56 @@ fn mkdir(p: &Path) -> Result<()> {
 }
 /// Create a fresh, single-pair CA. Only the two leaf private keys are retained.
 pub fn init(dir: &Path, client: SocketAddrV4, server: SocketAddrV4, cipher: Cipher) -> Result<()> {
+    generate(dir, client, server, cipher, None)
+}
+type Policy = (Vec<ipnet::IpNet>, Vec<std::net::IpAddr>);
+pub fn init_vpn(
+    dir: &Path,
+    server: SocketAddrV4,
+    cipher: Cipher,
+    routes: Vec<ipnet::IpNet>,
+    dns: Vec<std::net::IpAddr>,
+) -> Result<()> {
+    generate(
+        dir,
+        SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+        server,
+        cipher,
+        Some((routes, dns)),
+    )
+}
+fn generate(
+    dir: &Path,
+    client: SocketAddrV4,
+    server: SocketAddrV4,
+    cipher: Cipher,
+    policy: Option<Policy>,
+) -> Result<()> {
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose as Usage, IsCa,
         Issuer, KeyPair,
     };
     ensure!(
-        client != server && client.port() != 0 && server.port() != 0,
+        client != server && (policy.is_some() || client.port() != 0) && server.port() != 0,
         "invalid endpoints"
     );
     let config = |srv: bool| {
         let i = srv as u8;
+        let (routes, dns) = policy.clone().filter(|_| !srv).unwrap_or_default();
+        let mode = if policy.is_none() {
+            Mode::Pair
+        } else if srv {
+            Mode::Gateway
+        } else if routes.is_empty() {
+            Mode::Full
+        } else {
+            Mode::Split
+        };
         Config {
             server: srv,
+            mode,
+            routes,
+            dns,
             identity: ".".into(),
             local: if srv { server } else { client },
             peer: if srv { client } else { server },
@@ -262,11 +322,17 @@ pub(crate) async fn handshake(c: &mut Config, ceiling: u16) -> Result<(Stream, u
         let listener = TcpListener::bind(c.local).await?;
         loop {
             let (sock, addr) = listener.accept().await?;
-            if addr.ip() != *c.peer.ip() {
+            if c.mode == Mode::Pair && addr.ip() != *c.peer.ip() {
                 continue;
             }
             sock.set_nodelay(true)?;
             if let Ok(Ok(s)) = timeout(Duration::from_secs(8), accept.accept(sock)).await {
+                if c.mode == Mode::Gateway {
+                    let std::net::SocketAddr::V4(observed) = addr else {
+                        continue;
+                    };
+                    c.peer = observed;
+                }
                 break s.into();
             }
         }

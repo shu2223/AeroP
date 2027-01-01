@@ -41,11 +41,11 @@ def assemble(target, evidence, kernel_revision=None):
     out.mkdir(parents=True)
     for name in ("README.md", "README.zh-CN.md", "GLOSSARY.md", "CHANGELOG.md", "SECURITY.md",
                  "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE",
-                 "docs/architecture.md", "docs/adr/0004-p3.md", "docs/p3-wire.md",
+                 "docs/vpn.md", "docs/vpn-validation.md", "docs/architecture.md", "docs/adr/0004-p3.md", "docs/p3-wire.md",
                  "p3/Cargo.toml", "p3/README.md", "p3/kernel/Makefile", "p3/kernel/README.md",
                  "p3/kernel/aerop3.c", "p3/kernel/COPYING", "scripts/notice.py"):
         copy(ROOT / name, out / name)
-    for pattern in ("src/*.rs", "tests/*.rs", "examples/*.rs", "lab/*.sh", "lab/*.py"):
+    for pattern in ("src/*.rs", "src/*.ps1", "src/*.sh", "tests/*.rs", "examples/*.rs", "lab/*.sh", "lab/*.py"):
         for src in (ROOT / "p3").glob(pattern):
             copy(src, out / src.relative_to(ROOT))
     for platform, directory, ext in (
