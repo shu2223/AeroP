@@ -6,10 +6,11 @@
 **/*.der
 *.pdb
 .env
-/fuzz/target/
-/fuzz/artifacts/
 __pycache__/
 *.local.toml
+**/p3.toml
+*.pcap
+*.pcapng
 /keys/
 *.sock
 *.profraw

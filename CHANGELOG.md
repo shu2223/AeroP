@@ -1,11 +1,11 @@
-# Changelog · 版本记录
+# Changelog · 更新记录
 
-## 1.0.0
+## v3.0.0 · 2027-01-01
 
-First public release under Apache-2.0. Includes the Rust SDK, client, server, benchmark tool, AeroP/1 reference implementation and experimental AeroP/2 and Linux XFRM backends. All three commands support `--version`.
+AeroP/3 is the only active implementation in this workspace. It includes the Rust SDK, CLI, Linux kernel module source and isolated test tools. Previously published tags remain available in Git.
 
-首次开源发布，包含 Rust SDK、客户端、服务端、基准工具、AeroP/1 参考实现及实验性的 AeroP/2 和 Linux 内核后端。三个命令均支持 `--version`。
+当前工作区只包含 AeroP/3 的 Rust SDK、命令行、Linux 内核模块源码与隔离验证工具。既有发布标签保留在 Git 中。
 
-Earlier `2.0.0-dev.*` labels identified internal experiments. The public software version starts at 1.0.0. Wire identifiers and authentication requirements are unchanged. See [performance](docs/performance.md) and [security](SECURITY.md) for open items.
+### Linux 数据通道第 2 版
 
-内部研发编号 `2.0.0-dev.*` 仅用于区分实验记录。公开软件版本从 1.0.0 开始，线协议标识和认证要求保持不变。
+适配 Linux 7.0 与 6.12 的 UDP 隧道发送接口。新增 TCP 分段、小包低延迟路径、根据本端流量调整的跨核接收、批量出队及可选外层 UDP GSO。用户态程序版本为 3.0.0。测试工具增加原生后端记录、丢包诊断、等速对照与配对检验。本次发布保留以下限制。单向吞吐增幅未通过配对显著性检验，弱网性能未达到目标，Windows Wintun 实际网卡互通尚未验证。未进行长期稳定性测试。

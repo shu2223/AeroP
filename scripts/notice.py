@@ -1,10 +1,16 @@
 """Generate a dependency inventory and retain copyright notices from locally installed crates."""
 from pathlib import Path
-import subprocess as sp,json,hashlib
+import subprocess as sp,json,hashlib,sys
 targets=['x86_64-pc-windows-msvc','x86_64-unknown-linux-musl']
 data=json.loads(sp.check_output(['cargo','metadata','--locked','--format-version','1',*[arg for target in targets for arg in ('--filter-platform',target)]]))
-pkgs=[p for p in data['packages'] if p['source']]
-report=Path('outputs/reports')
+selected = set()
+for target in targets:
+    rows = sp.check_output(['cargo','tree','--locked','--target',target,
+                            '--prefix','none','--format','{p}','--no-dedupe'], encoding='utf-8')
+    selected.update(tuple(row.split()[:2]) for row in rows.splitlines() if row.strip())
+pkgs=[p for p in data['packages'] if p['source'] and (p['name'],'v'+p['version']) in selected]
+assert {i for i in selected if i[0] != 'aerop3'} == {(p['name'],'v'+p['version']) for p in pkgs}
+report=Path(sys.argv[1]) if len(sys.argv)>1 else Path('outputs/reports')
 texts={}
 missing=[]
 listing=[]
