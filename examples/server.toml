@@ -1,0 +1,11 @@
+listen = "127.0.0.1:40100"
+identity = "keys/server"
+# Windows 控制接口示例
+# control = '\\.\pipe\aerop-lab'
+# Linux 控制接口示例
+# control = "keys/aerop.sock"
+# control_key = "keys/control.key"
+[policy]
+targets = ["127.0.0.1:40101","127.0.0.1:40102"]
+profile = "auto"
+tunnel = false

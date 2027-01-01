@@ -1,0 +1,16 @@
+/target/
+/.tools/
+/outputs/
+**/*.key
+**/*.pem
+**/*.der
+*.pdb
+.env
+/fuzz/target/
+/fuzz/artifacts/
+__pycache__/
+*.local.toml
+/keys/
+*.sock
+*.profraw
+*.profdata
