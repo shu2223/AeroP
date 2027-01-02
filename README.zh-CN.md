@@ -15,3 +15,5 @@ cargo run --locked --release --example aerop3-probe
 ```
 
 请阅读[运行指南](p3/README.md)、[架构](docs/architecture.md)及[研发决定](docs/adr/0004-p3.md)。Linux 内核组件使用 GPL-2.0-only，限专用可销毁测试环境。Rust 包使用 Apache-2.0。[下载 v3.1.0](https://github.com/shu2223/AeroP/releases/tag/v3.1.0)。3.1 已通过 Windows Wintun 到 Linux 网关的公网短测，详见[验证记录](docs/vpn-validation.md)。
+
+可选的[用户态网关研究日志与隧道回显](docs/research.md)默认关闭，需由网关管理员分别启用。

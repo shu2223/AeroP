@@ -52,10 +52,21 @@ impl Drop for Pair {
     }
 }
 fn pair(cipher: Cipher) -> Result<(Pair, Config, Config)> {
-    let s = TcpListener::bind("127.0.0.1:0")?;
-    let port = s.local_addr()?.port();
-    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-    let _udp = UdpSocket::bind(addr)?;
+    // TCP port zero does not reserve that UDP port. Concurrent tests may
+    // already be using it for an ephemeral client.
+    let mut retries = 0;
+    let (_tcp, _udp, addr) = loop {
+        let tcp = TcpListener::bind("127.0.0.1:0")?;
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, tcp.local_addr()?.port());
+        match UdpSocket::bind(addr) {
+            Ok(udp) => break (tcp, udp, addr),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && retries < 32 => {
+                retries += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let port = addr.port();
     let client = UdpSocket::bind("127.0.0.1:0")?;
     let dir = std::env::temp_dir().join(format!("ap3-{}-{port}", std::process::id()));
     init(

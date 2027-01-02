@@ -127,5 +127,6 @@ impl Receiver {
     }
 }
 
+mod research;
 mod session;
-pub use session::{Channel, run, supervise, with_channel};
+pub use session::{Channel, Observation, run, supervise, with_channel};

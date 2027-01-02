@@ -37,7 +37,7 @@ struct Keys {
     alternate: Option<Epoch>,
 }
 impl Keys {
-    fn open<'a>(&mut self, b: &'a mut [u8]) -> Result<&'a mut [u8]> {
+    fn open(&mut self, b: &mut [u8]) -> Result<bool> {
         ensure!(b.len() > OVERHEAD, "short frame");
         let id = u32::from_be_bytes(b[4..8].try_into()?);
         let key = if id == self.current.n {
@@ -46,7 +46,11 @@ impl Keys {
             self.alternate.as_mut().context("unknown epoch")?
         };
         ensure!(id == key.n && Instant::now() < key.until, "expired");
-        key.rx.open(b)
+        // A successfully authenticated, replay-checked packet that did not
+        // advance this epoch's high water mark arrived out of order.
+        let previous = key.rx.top;
+        key.rx.open(b)?;
+        Ok(key.rx.top == previous)
     }
 }
 trait Plane {
@@ -54,8 +58,18 @@ trait Plane {
     fn switch(&self, id: u32) -> Result<()>;
     fn count(&self) -> Result<u64>;
 }
+/// Numeric-only observer for authenticated sessions. Callbacks must never block.
+#[derive(Copy, Clone)]
+pub enum Observation {
+    UdpSent(usize),
+    UdpReceived(usize),
+    Reordered,
+    Rotated,
+    SendQueueDrop,
+}
 /// Connected UDP channel. Enforces the configured inner IP policy in both directions.
 pub struct Channel {
+    observer: std::sync::OnceLock<fn(Observation)>,
     cfg: Config,
     socket: UdpSocket,
     sent: AtomicU64,
@@ -76,6 +90,8 @@ impl Plane for Channel {
         let mut old = std::mem::replace(&mut keys.current, e);
         old.until = old.until.min(Instant::now() + Duration::from_secs(3));
         keys.alternate = Some(old);
+        drop(keys);
+        self.emit(Observation::Rotated);
         Ok(())
     }
     fn count(&self) -> Result<u64> {
@@ -104,6 +120,15 @@ fn allowed(c: &Config, b: &[u8], out: bool) -> bool {
 }
 
 impl Channel {
+    pub fn observe(&self, sink: fn(Observation)) -> bool {
+        self.observer.set(sink).is_ok()
+    }
+    #[inline]
+    fn emit(&self, o: Observation) {
+        if let Some(f) = self.observer.get() {
+            f(o)
+        }
+    }
     /// Inner IP bytes sent and received in this session, excluding keepalives.
     pub fn traffic(&self) -> (u64, u64) {
         (self.sent.load(Relaxed), self.received.load(Relaxed))
@@ -145,6 +170,7 @@ impl Channel {
         let k = control::export(c, stream, 1)?;
         let socket = crate::vpn::bind(c, stream).await?;
         Ok(Self {
+            observer: Default::default(),
             cfg: c.clone(),
             socket,
             sent: AtomicU64::new(0),
@@ -176,6 +202,7 @@ impl Channel {
             keys.current.tx.seal(buf)?;
         }
         ensure!(self.socket.send(buf).await? == buf.len(), "short UDP write");
+        self.emit(Observation::UdpSent(buf.len()));
         if buf.len() > OVERHEAD + 1 {
             self.sent.fetch_add((buf.len() - OVERHEAD) as u64, Relaxed);
         }
@@ -200,8 +227,13 @@ impl Channel {
             if n <= OVERHEAD || n > self.cfg.mtu as usize + OVERHEAD {
                 continue;
             }
-            if self.keys.lock().unwrap().open(&mut b[..n]).is_ok() {
+            let accepted = self.keys.lock().unwrap().open(&mut b[..n]);
+            if let Ok(reordered) = accepted {
+                if reordered {
+                    self.emit(Observation::Reordered);
+                }
                 self.authenticated.fetch_add(1, Relaxed);
+                self.emit(Observation::UdpReceived(n));
                 if allowed(&self.cfg, &b[16..n - 16], false) {
                     self.received.fetch_add((n - OVERHEAD) as u64, Relaxed);
                     return Ok(&b[16..n - 16]);
@@ -224,6 +256,7 @@ impl Channel {
                         .downcast_ref::<std::io::Error>()
                         .and_then(|e| e.raw_os_error());
                     if matches!(code, Some(105 | 10055)) {
+                        self.emit(Observation::SendQueueDrop);
                         drops += 1;
                         if drops.is_power_of_two() {
                             eprintln!("P3 send queue full, dropped {drops}");
@@ -245,9 +278,32 @@ impl Channel {
                 }
             }
         };
+        let echo = crate::research::echo_port(&self.cfg);
         let inbound = async {
+            let mut last = None;
             loop {
                 let packet = self.recv(&mut rx).await?;
+                if let Some(port) = echo
+                    && crate::research::request(packet, &self.cfg, port)
+                {
+                    use crate::research::EchoResult;
+                    let result = if last
+                        .is_none_or(|a: Instant| a.elapsed() >= Duration::from_millis(150))
+                    {
+                        last = Some(Instant::now());
+                        let mut response = packet.to_vec();
+                        response[12..20].rotate_left(4);
+                        response[20..24].rotate_left(2);
+                        match self.send(&response).await {
+                            Ok(()) => EchoResult::Submitted,
+                            Err(_) => EchoResult::Failed,
+                        }
+                    } else {
+                        EchoResult::Limited
+                    };
+                    crate::research::echo_result(packet, result);
+                    continue;
+                }
                 if d.send(packet).await? != packet.len() {
                     return Err::<(), _>(anyhow::anyhow!("short TUN write"));
                 }
@@ -603,6 +659,7 @@ async fn run_capped(c: &Config, ceiling: u16) -> Result<()> {
     addresses(c)?;
     let _link = crate::network::Network::link(c)?;
     timeout(Duration::from_secs(30), ready(&mut s)).await??;
+    let _research = crate::research::start(c, &ch);
     eprintln!("P3 userspace ready {} mtu {}", c.interface, c.mtu);
     tokio::select! {result=monitored(offered,initial_cap,c,s,&ch)=>result,result=ch.pump(&dev)=>result,result=ch.heartbeat(true)=>result}
 }
